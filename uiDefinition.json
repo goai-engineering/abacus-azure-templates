@@ -64,6 +64,16 @@
             "visible": "[equals(steps('sizing').deploymentTier, 'cluster')]"
           },
           {
+            "name": "useSpot",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Run the model-serving VM(s) as Azure Spot — evictable, typically 70-85% cheaper. Test/dev environments only.",
+            "toolTip": "Spot VMs can be evicted when Azure needs the capacity. Eviction policy is Deallocate: the VM stops but all disks (including the downloaded model weights) persist — restart with 'az vm start'. Example: the Pilot SKU drops from ~$7.35/hr to ~$1.36/hr (East US). Do not use for production SLAs. The cluster head VM always remains a regular VM.",
+            "constraints": {
+              "required": false
+            },
+            "visible": true
+          },
+          {
             "name": "trainingInfo",
             "type": "Microsoft.Common.InfoBox",
             "visible": "[equals(steps('sizing').deploymentTier, 'training')]",
@@ -242,8 +252,9 @@
           {
             "name": "repoBranch",
             "type": "Microsoft.Common.TextBox",
-            "label": "Repo branch",
-            "defaultValue": "main",
+            "label": "Release, tag or branch",
+            "defaultValue": "latest-release",
+            "toolTip": "latest-release installs the newest go1-v release. Enter a tag or branch name to install that instead.",
             "constraints": {
               "required": true
             }
@@ -264,6 +275,7 @@
       "location": "[location()]",
       "deploymentTier": "[steps('sizing').deploymentTier]",
       "clusterWorkerCount": "[if(equals(steps('sizing').deploymentTier, 'cluster'), steps('sizing').clusterWorkerCount, 1)]",
+      "useSpotInstances": "[coalesce(steps('sizing').useSpot, false)]",
       "dnsLabel": "[steps('network').dnsLabel]",
       "letsencryptEmail": "[steps('network').letsencryptEmail]",
       "sshSourceAddressPrefix": "[steps('network').sshSourceAddressPrefix]",

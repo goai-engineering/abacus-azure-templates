@@ -4,8 +4,8 @@
   "metadata": {
     "_generator": {
       "name": "bicep",
-      "version": "0.42.1.51946",
-      "templateHash": "14687481866980854816"
+      "version": "0.48.1.52935",
+      "templateHash": "9081176504222245973"
     }
   },
   "parameters": {
@@ -88,9 +88,9 @@
     },
     "repoBranch": {
       "type": "string",
-      "defaultValue": "main",
+      "defaultValue": "latest-release",
       "metadata": {
-        "description": "Git branch to deploy. The bootstrap clones this branch on the VM and the Custom Script Extension downloads the bootstrap script from it. Defaults to main since the Azure template was merged."
+        "description": "What to install: latest-release (the newest go1-v release tag, looked up when each VM first boots), or the name of a tag or branch. The VM clones it and runs the bootstrap script from it."
       }
     },
     "githubToken": {
@@ -105,6 +105,13 @@
       "defaultValue": "*",
       "metadata": {
         "description": "Optional: restrict SSH (port 22) to this CIDR. Default '*' allows all (recommended: lock down)."
+      }
+    },
+    "useSpotInstances": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Run the model-serving VM(s) as Azure Spot instances (evictable, typically 70-85% cheaper — e.g. the Pilot SKU drops from ~$7.35/hr to ~$1.36/hr). Eviction policy is Deallocate: on eviction the VM stops but disks (including the downloaded model) persist; restart it with `az vm start`. Recommended for test/dev environments, NOT for production SLAs. The cluster head VM (the public endpoint) always stays a regular VM."
       }
     },
     "llmModel": {
@@ -180,6 +187,7 @@
     "isCluster": "[equals(parameters('deploymentTier'), 'cluster')]",
     "isTraining": "[equals(parameters('deploymentTier'), 'training')]",
     "effectiveApiSecretKey": "[if(empty(parameters('apiSecretKey')), uniqueString(resourceGroup().id, deployment().name, 'api-secret'), parameters('apiSecretKey'))]",
+    "spotVmProps": "[if(parameters('useSpotInstances'), createObject('priority', 'Spot', 'evictionPolicy', 'Deallocate', 'billingProfile', createObject('maxPrice', json('-1'))), createObject())]",
     "fqdn": "[format('{0}.{1}.cloudapp.azure.com', parameters('dnsLabel'), parameters('location'))]",
     "ubuntuHpcImage": {
       "publisher": "microsoft-dsvm",
@@ -198,7 +206,8 @@
     "tokenizedCloneUrl": "[if(empty(parameters('githubToken')), format('{0}.git', variables('repoBaseUrl')), format('https://x-access-token:{0}@{1}.git', parameters('githubToken'), variables('hostlessRepo')))]",
     "commonEnv": "[join(createArray(format('export ABACUS_REPO_URL=\"{0}\"', parameters('repoUrl')), format('export ABACUS_REPO_BRANCH=\"{0}\"', parameters('repoBranch')), format('export ABACUS_GITHUB_TOKEN=\"{0}\"', parameters('githubToken')), format('export HF_TOKEN=\"{0}\"', parameters('hfToken')), format('export SERVER_HOSTNAME=\"{0}\"', variables('fqdn')), format('export LETSENCRYPT_EMAIL=\"{0}\"', parameters('letsencryptEmail')), format('export API_SECRET_KEY=\"{0}\"', variables('effectiveApiSecretKey')), format('export LLM_MODEL=\"{0}\"', parameters('llmModel')), format('export MAX_MODEL_LEN=\"{0}\"', parameters('maxModelLen')), format('export LLM_TENSOR_PARALLEL=\"{0}\"', variables('cfg').tensorParallelSize), format('export LLM_MAX_NUM_SEQS=\"{0}\"', variables('cfg').maxNumSeqs), format('export TRAINING_LLM_MODEL=\"{0}\"', parameters('llmModel'))), ' && ')]",
     "singleVmBootstrapFile": "[if(variables('isTraining'), 'bootstrap-training.sh', 'bootstrap-allinone.sh')]",
-    "stageCloneCommand": "[format('apt-get update -qq && apt-get install -y -qq git && rm -rf /opt/abacus-bootstrap && git clone --depth 1 --branch \"{0}\" \"{1}\" /opt/abacus-bootstrap', parameters('repoBranch'), variables('tokenizedCloneUrl'))]",
+    "resolveReleaseCommand": "[format('if [ \"$ABACUS_REPO_BRANCH\" = latest-release ]; then ABACUS_REPO_BRANCH=$(git ls-remote --tags --refs \"{0}\" \"go1-v*\" | sed \"s#.*refs/tags/##\" | grep -E \"^go1-v[0-9]+([.][0-9]+)+$\" | sort -V | tail -1); if [ -z \"$ABACUS_REPO_BRANCH\" ]; then echo \"ERROR: no go1-v release tag could be read from {1}, so nothing was installed. Check the repo URL and the GitHub token, or set repoBranch to a tag or branch.\" >&2; exit 1; fi; if [ -d /opt/abacus/server/.git ]; then git -C /opt/abacus/server fetch \"{2}\" \"+refs/tags/$ABACUS_REPO_BRANCH:refs/remotes/origin/$ABACUS_REPO_BRANCH\"; fi; fi', variables('tokenizedCloneUrl'), parameters('repoUrl'), variables('tokenizedCloneUrl'))]",
+    "stageCloneCommand": "[format('apt-get update -qq && apt-get install -y -qq git && rm -rf /opt/abacus-bootstrap && {0} && git clone --depth 1 --branch \"$ABACUS_REPO_BRANCH\" \"{1}\" /opt/abacus-bootstrap', variables('resolveReleaseCommand'), variables('tokenizedCloneUrl'))]",
     "workerIpList": "[if(variables('isCluster'), join(variables('workerIpsArray'), ','), '')]"
   },
   "resources": [
@@ -405,57 +414,7 @@
       "name": "abacus-vm",
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
-      "properties": {
-        "hardwareProfile": {
-          "vmSize": "[variables('cfg').gpuVmSize]"
-        },
-        "storageProfile": {
-          "imageReference": "[if(variables('isTraining'), variables('ubuntuLtsImage'), variables('ubuntuHpcImage'))]",
-          "osDisk": {
-            "name": "abacus-vm-os",
-            "createOption": "FromImage",
-            "caching": "ReadWrite",
-            "managedDisk": {
-              "storageAccountType": "Premium_LRS"
-            },
-            "diskSizeGB": 256
-          },
-          "dataDisks": [
-            {
-              "name": "abacus-vm-data",
-              "createOption": "Empty",
-              "diskSizeGB": "[variables('cfg').dataDiskSizeGiB]",
-              "lun": 0,
-              "caching": "ReadOnly",
-              "managedDisk": {
-                "storageAccountType": "Premium_LRS"
-              }
-            }
-          ]
-        },
-        "osProfile": {
-          "computerName": "abacus",
-          "adminUsername": "[parameters('adminUsername')]",
-          "linuxConfiguration": {
-            "disablePasswordAuthentication": true,
-            "ssh": {
-              "publicKeys": [
-                {
-                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
-                  "keyData": "[parameters('adminSshPublicKey')]"
-                }
-              ]
-            }
-          }
-        },
-        "networkProfile": {
-          "networkInterfaces": [
-            {
-              "id": "[resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public')]"
-            }
-          ]
-        }
-      },
+      "properties": "[union(createObject('hardwareProfile', createObject('vmSize', variables('cfg').gpuVmSize), 'storageProfile', createObject('imageReference', if(variables('isTraining'), variables('ubuntuLtsImage'), variables('ubuntuHpcImage')), 'osDisk', createObject('name', 'abacus-vm-os', 'createOption', 'FromImage', 'caching', 'ReadWrite', 'managedDisk', createObject('storageAccountType', 'Premium_LRS'), 'diskSizeGB', 256), 'dataDisks', createArray(createObject('name', 'abacus-vm-data', 'createOption', 'Empty', 'diskSizeGB', variables('cfg').dataDiskSizeGiB, 'lun', 0, 'caching', 'ReadOnly', 'managedDisk', createObject('storageAccountType', 'Premium_LRS')))), 'osProfile', createObject('computerName', 'abacus', 'adminUsername', parameters('adminUsername'), 'linuxConfiguration', createObject('disablePasswordAuthentication', true(), 'ssh', createObject('publicKeys', createArray(createObject('path', format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername')), 'keyData', parameters('adminSshPublicKey')))))), 'networkProfile', createObject('networkInterfaces', createArray(createObject('id', resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public'))))), variables('spotVmProps'))]",
       "dependsOn": [
         "[resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public')]"
       ]
@@ -532,57 +491,7 @@
       "name": "[format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
-      "properties": {
-        "hardwareProfile": {
-          "vmSize": "[variables('cfg').gpuVmSize]"
-        },
-        "storageProfile": {
-          "imageReference": "[variables('ubuntuHpcImage')]",
-          "osDisk": {
-            "name": "[format('abacus-worker-{0}-os', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
-            "createOption": "FromImage",
-            "caching": "ReadWrite",
-            "managedDisk": {
-              "storageAccountType": "Premium_LRS"
-            },
-            "diskSizeGB": 256
-          },
-          "dataDisks": [
-            {
-              "name": "[format('abacus-worker-{0}-data', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
-              "createOption": "Empty",
-              "diskSizeGB": "[variables('cfg').dataDiskSizeGiB]",
-              "lun": 0,
-              "caching": "ReadOnly",
-              "managedDisk": {
-                "storageAccountType": "Premium_LRS"
-              }
-            }
-          ]
-        },
-        "osProfile": {
-          "computerName": "[format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
-          "adminUsername": "[parameters('adminUsername')]",
-          "linuxConfiguration": {
-            "disablePasswordAuthentication": true,
-            "ssh": {
-              "publicKeys": [
-                {
-                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
-                  "keyData": "[parameters('adminSshPublicKey')]"
-                }
-              ]
-            }
-          }
-        },
-        "networkProfile": {
-          "networkInterfaces": [
-            {
-              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('abacus-nic-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]]))]"
-            }
-          ]
-        }
-      },
+      "properties": "[union(createObject('hardwareProfile', createObject('vmSize', variables('cfg').gpuVmSize), 'storageProfile', createObject('imageReference', variables('ubuntuHpcImage'), 'osDisk', createObject('name', format('abacus-worker-{0}-os', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]), 'createOption', 'FromImage', 'caching', 'ReadWrite', 'managedDisk', createObject('storageAccountType', 'Premium_LRS'), 'diskSizeGB', 256), 'dataDisks', createArray(createObject('name', format('abacus-worker-{0}-data', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]), 'createOption', 'Empty', 'diskSizeGB', variables('cfg').dataDiskSizeGiB, 'lun', 0, 'caching', 'ReadOnly', 'managedDisk', createObject('storageAccountType', 'Premium_LRS')))), 'osProfile', createObject('computerName', format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]), 'adminUsername', parameters('adminUsername'), 'linuxConfiguration', createObject('disablePasswordAuthentication', true(), 'ssh', createObject('publicKeys', createArray(createObject('path', format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername')), 'keyData', parameters('adminSshPublicKey')))))), 'networkProfile', createObject('networkInterfaces', createArray(createObject('id', resourceId('Microsoft.Network/networkInterfaces', format('abacus-nic-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]])))))), variables('spotVmProps'))]",
       "dependsOn": [
         "[resourceId('Microsoft.Network/networkInterfaces', format('abacus-nic-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]]))]"
       ]
@@ -680,6 +589,10 @@
     "gpuVmSize": {
       "type": "string",
       "value": "[variables('cfg').gpuVmSize]"
+    },
+    "spotInstances": {
+      "type": "bool",
+      "value": "[parameters('useSpotInstances')]"
     },
     "workerCount": {
       "type": "int",
